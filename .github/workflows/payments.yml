@@ -60,7 +60,7 @@ jobs:
           cache-from: type=gha,scope=payments
           cache-to: type=gha,scope=payments,mode=max
 
-      - uses: sigstore/cosign-installer@v4
+      - uses: sigstore/cosign-installer@v4.1.4
 
       # Se firma el digest, no la etiqueta: la etiqueta puede moverse y el digest no.
       - name: Firmar la imagen

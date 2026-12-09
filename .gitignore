@@ -13,6 +13,11 @@ obj/
 .env.*
 !.env.example
 
+# Llave privada de cosign y su contraseña: viven solo en los secrets de GitHub
+cosign.key
+cosign.password
+*.key
+
 # Datos generados
 storage/
 *.pdf

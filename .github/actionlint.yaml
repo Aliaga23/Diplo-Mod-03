@@ -1,0 +1,4 @@
+# Etiquetas del runner self-hosted de la VM (docs/servidor-ubuntu.md).
+self-hosted-runner:
+  labels:
+    - entradasya

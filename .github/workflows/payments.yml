@@ -1,6 +1,11 @@
-# Pipeline de payments: cada push a main que toque backend/go-payments lo despliega en el servidor Ubuntu.
-# Corre en el runner self-hosted instalado en la VM (ver docs/servidor-ubuntu.md, paso 8).
-name: deploy-payments
+# Pipeline de payments (Go): cada push a main que toque backend/go-payments pasa por cuatro pasos.
+#   1. imagen:     construye la imagen y la sube a GHCR (runner de GitHub).
+#   2. firma:      la firma con cosign usando la llave privada guardada como secret del repo.
+#   3. verificación: comprueba la firma con cosign.pub antes de dar la imagen por buena.
+#   4. despliegue: en la VM (runner self-hosted) se vuelve a verificar la firma y recién entonces
+#                  se usa la imagen con docker compose. Una imagen sin firma válida nunca llega a correr.
+# Ver docs/contenedores.md.
+name: payments
 
 on:
   push:
@@ -11,46 +16,101 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: deploy-payments
+  group: payments
   cancel-in-progress: false
 
 permissions:
   contents: read
 
+env:
+  IMAGEN: ghcr.io/aliaga23/entradasya-payments
+
 jobs:
-  deploy:
-    runs-on: [self-hosted, linux, entradasya]
-    env:
-      APP_DIR: /opt/entradasya/payments
-      ENV_FILE: /etc/entradasya/payments.env
-    defaults:
-      run:
-        shell: bash
-        working-directory: backend/go-payments
+  imagen:
+    name: Construir, firmar y verificar la imagen
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
     steps:
       - uses: actions/checkout@v5
 
-      - name: Verificar y compilar
+      - uses: docker/setup-buildx-action@v4
+
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Construir y subir a GHCR
+        id: build
+        uses: docker/build-push-action@v7
+        with:
+          context: backend/go-payments
+          push: true
+          tags: |
+            ${{ env.IMAGEN }}:${{ github.sha }}
+            ${{ env.IMAGEN }}:latest
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+          cache-from: type=gha,scope=payments
+          cache-to: type=gha,scope=payments,mode=max
+
+      - uses: sigstore/cosign-installer@v4
+
+      # Se firma el digest, no la etiqueta: la etiqueta puede moverse y el digest no.
+      - name: Firmar la imagen
+        env:
+          COSIGN_PRIVATE_KEY: ${{ secrets.COSIGN_PRIVATE_KEY }}
+          COSIGN_PASSWORD: ${{ secrets.COSIGN_PASSWORD }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: cosign sign --yes --key env://COSIGN_PRIVATE_KEY "$IMAGEN@$DIGEST"
+
+      - name: Verificar la firma
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: cosign verify --key cosign.pub "$IMAGEN@$DIGEST"
+
+  desplegar:
+    name: Verificar la firma y desplegar
+    needs: imagen
+    runs-on: [self-hosted, linux, entradasya]
+    permissions:
+      contents: read
+      packages: read
+    env:
+      DIGEST: ${{ needs.imagen.outputs.digest }}
+      # docker compose toma de aquí el proyecto y las variables reales del servidor.
+      COMPOSE_PROJECT_NAME: entradasya
+      COMPOSE_ENV_FILES: /etc/entradasya/entradasya.env
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Iniciar sesión en GHCR
+        run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+
+      # Antes de usar la imagen se confirma que es la que firmó el pipeline y que nadie la cambió.
+      - name: Verificar la firma antes de usar la imagen
         run: |
-          go vet ./...
-          go build -trimpath -o "$RUNNER_TEMP/payments" ./cmd/payments
+          cosign verify --key cosign.pub "$IMAGEN@$DIGEST" > /dev/null
+          echo "Firma válida: $IMAGEN@$DIGEST"
 
-      - name: Migraciones
+      - name: Desplegar con docker compose
         run: |
-          set -a; source "$ENV_FILE"; set +a
-          go tool goose -dir migrations postgres "$DATABASE_URL" up
+          export PAYMENTS_IMAGEN="$IMAGEN@$DIGEST"
+          docker compose pull payments payments-migraciones
+          docker compose run --rm --no-deps payments-migraciones
+          docker compose up -d --no-deps --no-build --wait --wait-timeout 120 payments
 
-      - name: Publicar en $APP_DIR
-        run: install -m 755 "$RUNNER_TEMP/payments" "$APP_DIR/payments"
-
-      - name: Reiniciar el servicio
-        run: sudo systemctl restart entradasya-payments
-
-      - name: Verificar salud
+      - name: Estado del servicio
+        if: always()
         run: |
-          for i in $(seq 1 30); do
-            curl -fsS http://127.0.0.1:4004/health/ready && exit 0
-            sleep 1
-          done
-          journalctl -u entradasya-payments -n 50 --no-pager
-          exit 1
+          docker compose ps payments
+          docker compose logs --tail 50 payments

@@ -1,6 +1,6 @@
-# Infraestructura de apoyo SOLO para desarrollo local en Windows.
-# Los 8 servicios NO van en contenedores (v1): se ejecutan nativos con su README.
-# Aquí solo viven PostgreSQL y Mailpit para no instalarlos a mano en la PC.
+# Infraestructura de apoyo para correr los servicios NATIVOS en desarrollo (cada uno con su README).
+# Aquí solo viven PostgreSQL y Mailpit, para no instalarlos a mano en la PC.
+# Para levantar todo en contenedores se usa el compose.yaml de la raíz (docs/contenedores.md).
 #
 #   docker compose -f infra/local/compose.yaml up -d
 #   docker compose -f infra/local/compose.yaml down        # conserva los datos

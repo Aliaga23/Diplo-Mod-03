@@ -1,0 +1,80 @@
+# EntradasYa · reglas propias de Falco.
+# Se cargan después de las reglas por defecto (falco_rules.yaml), desde /etc/falco/rules.d/.
+#
+# Los contenedores de EntradasYa son inmutables: sistema de archivos de solo lectura, sin shell en
+# la mayoría de las imágenes y un único proceso por contenedor. Cualquiera de estos eventos
+# significa que alguien entró al contenedor o que el proceso fue comprometido.
+#
+# Probar (con el compose levantado):
+#   docker compose exec tickets sh -c 'id'            → "Shell en un contenedor de EntradasYa"
+#   docker compose exec tickets pip --version         → "Gestor de paquetes en un contenedor de EntradasYa"
+#   docker compose logs falco
+#
+# Seguimiento en vivo: docker compose logs -f falco
+
+- macro: contenedor_entradasya
+  condition: (container.image.repository contains "entradasya-")
+
+- list: shells_entradasya
+  items: [sh, ash, bash, dash, zsh, ksh, busybox]
+
+- list: gestores_paquetes_entradasya
+  items: [apt, apt-get, dpkg, apk, pip, pip3, uv, npm, npx, pnpm, yarn, corepack, dotnet-ef, go]
+
+- list: redes_privadas_entradasya
+  items: ['"10.0.0.0/8"', '"172.16.0.0/12"', '"192.168.0.0/16"', '"127.0.0.0/8"']
+
+- rule: Shell en un contenedor de EntradasYa
+  desc: >
+    Se abrió una shell dentro de un contenedor de la aplicación. Ningún servicio la necesita para
+    funcionar, así que es alguien ejecutando comandos a mano (docker exec) o un atacante.
+  condition: >
+    spawned_process and container and contenedor_entradasya
+    and proc.name in (shells_entradasya)
+  output: >
+    Shell en un contenedor de EntradasYa
+    (contenedor=%container.name imagen=%container.image.repository:%container.image.tag
+    usuario=%user.name uid=%user.uid comando="%proc.cmdline" padre=%proc.pname)
+  priority: WARNING
+  tags: [entradasya, contenedor, shell, mitre_execution]
+
+- rule: Gestor de paquetes en un contenedor de EntradasYa
+  desc: >
+    Se ejecutó un gestor de paquetes dentro de un contenedor en ejecución. Las dependencias se
+    instalan solo al construir la imagen; instalar algo después rompe la inmutabilidad.
+  condition: >
+    spawned_process and container and contenedor_entradasya
+    and proc.name in (gestores_paquetes_entradasya)
+  output: >
+    Gestor de paquetes en un contenedor de EntradasYa
+    (contenedor=%container.name imagen=%container.image.repository:%container.image.tag
+    usuario=%user.name comando="%proc.cmdline")
+  priority: ERROR
+  tags: [entradasya, contenedor, software_mgmt, mitre_persistence]
+
+- rule: Escritura en directorios del sistema en EntradasYa
+  desc: >
+    Un proceso abrió para escritura un archivo del sistema o del código de la aplicación. El
+    compose monta todo como solo lectura; si esto aparece, alguien quitó read_only o escapó de él.
+  condition: >
+    open_write and container and contenedor_entradasya
+    and (fd.name startswith /etc/ or fd.name startswith /usr/ or fd.name startswith /bin/
+         or fd.name startswith /sbin/ or fd.name startswith /app/)
+  output: >
+    Escritura en un directorio del sistema de EntradasYa
+    (contenedor=%container.name archivo=%fd.name proceso=%proc.name comando="%proc.cmdline")
+  priority: ERROR
+  tags: [entradasya, contenedor, filesystem, mitre_persistence]
+
+- rule: Conexión fuera de la red interna desde EntradasYa
+  desc: >
+    Un servicio intentó conectarse a una IP pública. Los servicios solo hablan entre ellos, con
+    PostgreSQL y con Mailpit; una conexión hacia afuera apunta a exfiltración de datos.
+  condition: >
+    outbound and container and contenedor_entradasya
+    and not fd.snet in (redes_privadas_entradasya)
+  output: >
+    Conexión hacia afuera desde EntradasYa
+    (contenedor=%container.name destino=%fd.sip:%fd.sport proceso=%proc.name comando="%proc.cmdline")
+  priority: CRITICAL
+  tags: [entradasya, contenedor, network, mitre_exfiltration]

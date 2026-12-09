@@ -1,0 +1,358 @@
+# EntradasYa · los 8 servicios, PostgreSQL, Mailpit y Falco en un solo Docker Compose.
+#
+#   docker compose up -d --build        # construye las imágenes en local y levanta todo
+#   docker compose ps                   # estado y salud de cada contenedor
+#   docker compose logs -f orders       # logs de un servicio
+#   docker compose down                 # baja todo (los datos quedan en los volúmenes)
+#
+# La web (única puerta de entrada) queda en http://localhost:8080 y la bandeja de Mailpit en
+# http://localhost:8025. Los demás servicios solo existen dentro de la red "interna".
+#
+# En el servidor no se construye nada: cada pipeline sube la imagen a GHCR, la firma con cosign,
+# verifica la firma y recién entonces la despliega. La imagen exacta llega por <SERVICIO>_IMAGEN
+# (ver docs/contenedores.md).
+#
+# Los valores por defecto son de desarrollo. En el servidor se reemplazan con un archivo
+# --env-file (las variables están listadas en .env.example).
+
+name: entradasya
+
+# ---------------------------------------------------------------------------
+# Bloques reutilizables
+# ---------------------------------------------------------------------------
+
+# Configuración común de los servicios que validan tokens o hablan entre sí.
+x-comun: &comun
+  HOST: 0.0.0.0
+  LOG_LEVEL: ${LOG_LEVEL:-info}
+  JWT_SECRET: ${JWT_SECRET:-dev-jwt-secret-entradasya-0123456789abcdef}
+  JWT_ISSUER: entradasya-auth
+  INTERNAL_API_TOKEN: ${INTERNAL_API_TOKEN:-dev-internal-token-entradasya}
+  HTTP_TIMEOUT_MS: 5000
+
+# Endurecimiento de cada contenedor de la aplicación: sistema de archivos de solo lectura,
+# sin capacidades de Linux y sin poder escalar privilegios.
+x-endurecido: &endurecido
+  read_only: true
+  tmpfs: [/tmp]
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  networks: [interna]
+
+# Servicio de larga vida: se reinicia salvo que lo detengamos a mano.
+x-servicio: &servicio
+  <<: *endurecido
+  restart: unless-stopped
+
+# Migraciones: corren una vez, con la misma imagen que el servicio, y terminan.
+x-migraciones: &migraciones
+  <<: *endurecido
+  restart: "no"
+  depends_on:
+    postgres:
+      condition: service_healthy
+
+# Cada 5 s, 3 s de espera por intento, 5 intentos antes de marcarlo como unhealthy.
+x-salud: &salud
+  interval: 5s
+  timeout: 3s
+  retries: 5
+  start_period: 15s
+
+# ---------------------------------------------------------------------------
+# Servicios
+# ---------------------------------------------------------------------------
+
+services:
+
+  # --- Infraestructura -----------------------------------------------------
+
+  postgres:
+    image: postgres:18-alpine
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
+    volumes:
+      - pgdata:/var/lib/postgresql
+      # Crea las 6 bases y sus usuarios la primera vez que arranca el volumen vacío.
+      - ./infra/postgres/crear-bases.sql:/docker-entrypoint-initdb.d/01-crear-bases.sql:ro
+    healthcheck:
+      <<: *salud
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+    restart: unless-stopped
+    networks: [interna]
+
+  mailpit:
+    image: axllent/mailpit:v1.33
+    ports:
+      - "8025:8025"   # bandeja web
+    restart: unless-stopped
+    # El SMTP (1025) solo se alcanza desde la red interna.
+    networks: [interna, publica]
+
+  # --- auth (Node.js) ------------------------------------------------------
+
+  auth-migraciones:
+    <<: *migraciones
+    image: ${AUTH_IMAGEN:-ghcr.io/aliaga23/entradasya-auth:latest}
+    build: ./backend/node-auth
+    command: ["src/scripts/migrate.ts"]
+    environment:
+      <<: *comun
+      DATABASE_URL: postgresql://auth_user:${AUTH_DB_PASSWORD:-auth_pass}@postgres:5432/auth_db
+      # Para cargar las cuentas de demostración:
+      #   docker compose run --rm auth-migraciones src/scripts/seed.ts
+      SEED_ORGANIZER_PASSWORD: ${SEED_ORGANIZER_PASSWORD:-Demo12345!}
+      SEED_PORTER_PASSWORD: ${SEED_PORTER_PASSWORD:-Demo12345!}
+
+  auth:
+    <<: *servicio
+    image: ${AUTH_IMAGEN:-ghcr.io/aliaga23/entradasya-auth:latest}
+    build: ./backend/node-auth
+    environment:
+      <<: *comun
+      PORT: 4001
+      DATABASE_URL: postgresql://auth_user:${AUTH_DB_PASSWORD:-auth_pass}@postgres:5432/auth_db
+      JWT_EXPIRES_IN: 2h
+    healthcheck:
+      <<: *salud
+      test: ["CMD", "/nodejs/bin/node", "-e",
+             "fetch('http://127.0.0.1:4001/health/ready').then(r=>process.exit(r.ok?0:1),()=>process.exit(1))"]
+    depends_on:
+      auth-migraciones:
+        condition: service_completed_successfully
+
+  # --- events (Python) -----------------------------------------------------
+
+  events-migraciones:
+    <<: *migraciones
+    image: ${EVENTS_IMAGEN:-ghcr.io/aliaga23/entradasya-events:latest}
+    build: ./backend/python-events
+    command: ["alembic", "upgrade", "head"]
+    environment:
+      <<: *comun
+      PORT: 4002
+      DATABASE_URL: postgresql+psycopg://events_user:${EVENTS_DB_PASSWORD:-events_pass}@postgres:5432/events_db
+
+  events:
+    <<: *servicio
+    image: ${EVENTS_IMAGEN:-ghcr.io/aliaga23/entradasya-events:latest}
+    build: ./backend/python-events
+    environment:
+      <<: *comun
+      PORT: 4002
+      DATABASE_URL: postgresql+psycopg://events_user:${EVENTS_DB_PASSWORD:-events_pass}@postgres:5432/events_db
+    healthcheck:
+      <<: *salud
+      test: ["CMD", "python", "-c",
+             "import urllib.request; urllib.request.urlopen('http://127.0.0.1:4002/health/ready', timeout=2)"]
+    depends_on:
+      events-migraciones:
+        condition: service_completed_successfully
+
+  # --- payments (Go) -------------------------------------------------------
+
+  payments-migraciones:
+    <<: *migraciones
+    image: ${PAYMENTS_IMAGEN:-ghcr.io/aliaga23/entradasya-payments:latest}
+    build: ./backend/go-payments
+    entrypoint: ["/app/goose", "up"]
+    environment:
+      GOOSE_DBSTRING: postgres://payments_user:${PAYMENTS_DB_PASSWORD:-payments_pass}@postgres:5432/payments_db
+
+  payments:
+    <<: *servicio
+    image: ${PAYMENTS_IMAGEN:-ghcr.io/aliaga23/entradasya-payments:latest}
+    build: ./backend/go-payments
+    environment:
+      <<: *comun
+      PORT: 4004
+      DATABASE_URL: postgres://payments_user:${PAYMENTS_DB_PASSWORD:-payments_pass}@postgres:5432/payments_db
+    healthcheck:
+      <<: *salud
+      test: ["CMD", "/app/healthcheck", "http://127.0.0.1:4004/health/ready"]
+    depends_on:
+      payments-migraciones:
+        condition: service_completed_successfully
+
+  # --- tickets (Python) ----------------------------------------------------
+
+  tickets-migraciones:
+    <<: *migraciones
+    image: ${TICKETS_IMAGEN:-ghcr.io/aliaga23/entradasya-tickets:latest}
+    build: ./backend/python-tickets
+    command: ["alembic", "upgrade", "head"]
+    environment:
+      <<: *comun
+      PORT: 4005
+      DATABASE_URL: postgresql+psycopg://tickets_user:${TICKETS_DB_PASSWORD:-tickets_pass}@postgres:5432/tickets_db
+
+  tickets:
+    <<: *servicio
+    image: ${TICKETS_IMAGEN:-ghcr.io/aliaga23/entradasya-tickets:latest}
+    build: ./backend/python-tickets
+    environment:
+      <<: *comun
+      PORT: 4005
+      DATABASE_URL: postgresql+psycopg://tickets_user:${TICKETS_DB_PASSWORD:-tickets_pass}@postgres:5432/tickets_db
+      DISPLAY_TIMEZONE: America/La_Paz
+    volumes:
+      - tickets-pdf:/var/lib/entradasya/tickets
+    healthcheck:
+      <<: *salud
+      test: ["CMD", "python", "-c",
+             "import urllib.request; urllib.request.urlopen('http://127.0.0.1:4005/health/ready', timeout=2)"]
+    depends_on:
+      tickets-migraciones:
+        condition: service_completed_successfully
+
+  # --- notifications (Node.js) ---------------------------------------------
+
+  notifications:
+    <<: *servicio
+    image: ${NOTIFICATIONS_IMAGEN:-ghcr.io/aliaga23/entradasya-notifications:latest}
+    build: ./backend/node-notifications
+    environment:
+      <<: *comun
+      PORT: 4006
+      SMTP_HOST: mailpit
+      SMTP_PORT: 1025
+      SMTP_TIMEOUT_MS: 5000
+      MAIL_FROM: EntradasYa <no-reply@entradasya.local>
+      WEB_BASE_URL: ${WEB_BASE_URL:-http://localhost:8080}
+    healthcheck:
+      <<: *salud
+      test: ["CMD", "/nodejs/bin/node", "-e",
+             "fetch('http://127.0.0.1:4006/health/ready').then(r=>process.exit(r.ok?0:1),()=>process.exit(1))"]
+    depends_on:
+      mailpit:
+        condition: service_started
+
+  # --- orders (.NET) -------------------------------------------------------
+
+  orders-migraciones:
+    <<: *migraciones
+    image: ${ORDERS_IMAGEN:-ghcr.io/aliaga23/entradasya-orders:latest}
+    build: ./backend/dotnet-orders
+    entrypoint: ["/app/efbundle"]
+    # El bundle es un ejecutable de un solo archivo: al arrancar se extrae en /tmp y desde ahí
+    # carga sus DLL, por eso este /tmp sí permite ejecutar.
+    tmpfs: ["/tmp:exec"]
+    environment: &orders-env
+      <<: *comun
+      PORT: 4003
+      DATABASE_URL: postgresql://orders_user:${ORDERS_DB_PASSWORD:-orders_pass}@postgres:5432/orders_db
+      EVENTS_URL: http://events:4002
+      PAYMENTS_URL: http://payments:4004
+      TICKETS_URL: http://tickets:4005
+      NOTIFICATIONS_URL: http://notifications:4006
+
+  orders:
+    <<: *servicio
+    image: ${ORDERS_IMAGEN:-ghcr.io/aliaga23/entradasya-orders:latest}
+    build: ./backend/dotnet-orders
+    environment: *orders-env
+    healthcheck:
+      <<: *salud
+      test: ["CMD", "/app/healthcheck", "http://127.0.0.1:4003/health/ready"]
+    depends_on:
+      orders-migraciones:
+        condition: service_completed_successfully
+      events:
+        condition: service_healthy
+      payments:
+        condition: service_healthy
+      tickets:
+        condition: service_healthy
+      # Criterio 3: si notifications está caído, orders igual vende. Solo se ordena el arranque.
+      notifications:
+        condition: service_started
+        required: false
+
+  # --- checkin (Go) --------------------------------------------------------
+
+  checkin-migraciones:
+    <<: *migraciones
+    image: ${CHECKIN_IMAGEN:-ghcr.io/aliaga23/entradasya-checkin:latest}
+    build: ./backend/go-checkin
+    entrypoint: ["/app/goose", "up"]
+    environment:
+      GOOSE_DBSTRING: postgres://checkin_user:${CHECKIN_DB_PASSWORD:-checkin_pass}@postgres:5432/checkin_db
+
+  checkin:
+    <<: *servicio
+    image: ${CHECKIN_IMAGEN:-ghcr.io/aliaga23/entradasya-checkin:latest}
+    build: ./backend/go-checkin
+    environment:
+      <<: *comun
+      PORT: 4007
+      DATABASE_URL: postgres://checkin_user:${CHECKIN_DB_PASSWORD:-checkin_pass}@postgres:5432/checkin_db
+      TICKETS_URL: http://tickets:4005
+    healthcheck:
+      <<: *salud
+      test: ["CMD", "/app/healthcheck", "http://127.0.0.1:4007/health/ready"]
+    depends_on:
+      checkin-migraciones:
+        condition: service_completed_successfully
+      tickets:
+        condition: service_healthy
+
+  # --- web (React + Nginx): la única puerta de entrada ---------------------
+
+  web:
+    <<: *servicio
+    image: ${WEB_IMAGEN:-ghcr.io/aliaga23/entradasya-web:latest}
+    build: ./frontend/react-web
+    ports:
+      - "${WEB_PORT:-8080}:8080"
+    networks: [interna, publica]
+    healthcheck:
+      <<: *salud
+      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:8080/"]
+    depends_on:
+      auth:
+        condition: service_healthy
+      events:
+        condition: service_healthy
+      orders:
+        condition: service_healthy
+      tickets:
+        condition: service_healthy
+      checkin:
+        condition: service_healthy
+
+  # --- Falco: detección de comportamiento anómalo en los contenedores ------
+  # Observa las llamadas al sistema del kernel (driver modern_ebpf) y avisa cuando un contenedor
+  # de EntradasYa hace algo que no debería: abrir una shell, instalar paquetes, escribir en
+  # directorios del sistema o conectarse fuera de la red interna. Reglas en infra/falco/.
+  #   docker compose logs -f falco
+
+  falco:
+    image: falcosecurity/falco:0.45.2
+    privileged: true
+    restart: unless-stopped
+    network_mode: none
+    command:
+      - falco
+      - -o
+      - engine.kind=modern_ebpf
+      - -o
+      - json_output=true
+      - -o
+      - priority=notice
+    volumes:
+      - /var/run/docker.sock:/host/var/run/docker.sock
+      - /proc:/host/proc:ro
+      - /etc:/host/etc:ro
+      - ./infra/falco/reglas-entradasya.yaml:/etc/falco/rules.d/reglas-entradasya.yaml:ro
+
+volumes:
+  pgdata:
+  tickets-pdf:
+
+networks:
+  # Sin salida a internet: aquí viven la base, los servicios y la cara interna de la web.
+  interna:
+    internal: true
+  # Red con puertos publicados hacia el host (solo la web y la bandeja de Mailpit).
+  publica:

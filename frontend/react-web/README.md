@@ -70,7 +70,7 @@ pnpm build                # → dist/
 
 Nginx sirve `dist/` como sitio estático, con `try_files $uri /index.html` para que funcionen las rutas de React.
 Además reenvía cada `/api/<servicio>/` al puerto del servicio, quitando el prefijo
-(ver `infra/nginx/entradasya.conf` y [`docs/contratos-api.md`](../../docs/contratos-api.md) §2).
+(ver `nginx.conf`, que va dentro de la imagen, y [`docs/contratos-api.md`](../../docs/contratos-api.md) §2).
 En desarrollo, el proxy de `vite.config.ts` reproduce exactamente esas mismas reglas.
 
 ## 6. Rutas

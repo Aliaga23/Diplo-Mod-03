@@ -1,0 +1,12 @@
+.venv
+__pycache__
+*.pyc
+.env
+.env.*
+!.env.example
+storage
+*.log
+.ruff_cache
+README.md
+Dockerfile
+.dockerignore

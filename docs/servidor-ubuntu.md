@@ -1,15 +1,17 @@
-# Servidor Ubuntu: instalación a mano y pipeline
+# Servidor Ubuntu: Docker y pipeline
 
-En la versión 1 todo se instala **a mano** en **un** servidor Ubuntu (sección 3 del documento).
-Esta guía va en orden. Cada bloque indica dónde se ejecuta: **[PC]** es PowerShell en Windows y **[VM]** es
-la terminal de la VM.
+EntradasYa corre en **un** servidor Ubuntu con Docker. Los 8 servicios, PostgreSQL, Mailpit y Falco
+se levantan con el `compose.yaml` del repositorio. El servidor no compila nada: cada pipeline sube a
+GHCR una imagen firmada, y en la VM se verifica la firma antes de usarla (ver [contenedores.md](contenedores.md)).
 
-| Ruta en la VM | Contenido |
+Esta guía va en orden. Cada bloque indica dónde se ejecuta: **[PC]** es PowerShell en Windows y **[VM]** es la
+terminal de la VM.
+
+| En la VM | Contenido |
 |---|---|
-| `/opt/entradasya/<servicio>` | Código o binario de cada servicio (lo actualiza el pipeline) |
-| `/etc/entradasya/<servicio>.env` | Variables de entorno y secretos de cada servicio (no se versiona) |
-| `/var/lib/entradasya/tickets` | PDFs de las entradas (carpeta local de tickets) |
-| `/var/www/entradasya` | Web compilada que sirve Nginx |
+| `~/entradasya` | Clon del repositorio. Se usa para levantar la infraestructura la primera vez |
+| `/etc/entradasya/entradasya.env` | Variables y secretos del compose (no se versiona) |
+| Volúmenes `entradasya_pgdata` y `entradasya_tickets-pdf` | Bases de datos y PDF de las entradas |
 
 ## 1. Crear la VM [PC]
 
@@ -20,129 +22,73 @@ multipass info entradasya            # anota la IPv4 (ej. 172.x.x.x)
 multipass shell entradasya           # entra a la VM
 ```
 
-Necesita 4 GB de RAM: corren 7 servicios (con .NET y dos Python), PostgreSQL y Mailpit.
-
-## 2. Paquetes del sistema [VM]
+## 2. Docker y cosign [VM]
 
 ```bash
 sudo apt-get update && sudo apt-get upgrade -y
-sudo apt-get install -y nginx postgresql curl git rsync jq ca-certificates gnupg unzip
+sudo apt-get install -y ca-certificates curl git jq
+
+# Docker Engine + plugin compose (script oficial de Docker)
+curl -fsSL https://get.docker.com | sudo sh
+
+# cosign: verifica la firma de cada imagen antes de usarla
+curl -fsSLo /tmp/cosign https://github.com/sigstore/cosign/releases/download/v3.1.6/cosign-linux-amd64
+sudo install -m 755 /tmp/cosign /usr/local/bin/cosign
 ```
 
-## 3. Runtimes [VM]
+Verifica: `docker version && docker compose version && cosign version`.
+
+## 3. Usuario que despliega [VM]
 
 ```bash
-# Node.js 24 LTS + pnpm (auth, notifications, compilación de la web)
-curl -fsSL https://deb.nodesource.com/setup_24.x | sudo -E bash -
-sudo apt-get install -y nodejs
-sudo corepack enable
-
-# .NET 10 SDK (orders)
-sudo add-apt-repository -y ppa:dotnet/backports
-sudo apt-get install -y dotnet-sdk-10.0
-
-# Go (payments, checkin): los go.mod piden Go 1.26
-curl -fsSL https://go.dev/dl/go1.26.0.linux-amd64.tar.gz | sudo tar -C /usr/local -xz
-echo 'export PATH=$PATH:/usr/local/go/bin' | sudo tee /etc/profile.d/go.sh
-
-# uv (events, tickets); instala y gestiona Python por proyecto
-curl -LsSf https://astral.sh/uv/install.sh | sudo env UV_INSTALL_DIR=/usr/local/bin sh
-
-# Mailpit (correo de prueba)
-curl -sL https://raw.githubusercontent.com/axllent/mailpit/develop/install.sh | sudo bash
-```
-
-Verifica: `node -v && pnpm -v && dotnet --list-sdks && /usr/local/go/bin/go version && uv --version && mailpit version`.
-
-## 4. Usuarios, carpetas y Mailpit [VM]
-
-```bash
-# Usuario que ejecuta los servicios (sin login) y usuario que despliega (runner del pipeline)
-sudo useradd --system --no-create-home --shell /usr/sbin/nologin entradasya
 sudo useradd --create-home --shell /bin/bash deploy
-sudo usermod -aG systemd-journal deploy
-
-for s in auth events orders payments tickets notifications checkin; do
-  sudo install -d -o deploy -g entradasya -m 755 /opt/entradasya/$s
-done
-sudo install -d -o deploy -g entradasya -m 755 /opt/entradasya/.python   # Python gestionado por uv
-sudo install -d -o entradasya -g entradasya -m 750 /var/lib/entradasya/tickets
-sudo install -d -o deploy -g www-data -m 755 /var/www/entradasya
+sudo usermod -aG docker deploy
 sudo install -d -o root -g deploy -m 750 /etc/entradasya
-
-# deploy solo puede reiniciar los servicios de EntradasYa, nada más
-echo 'deploy ALL=(root) NOPASSWD: /usr/bin/systemctl restart entradasya-*' | sudo tee /etc/sudoers.d/entradasya-deploy
-sudo chmod 440 /etc/sudoers.d/entradasya-deploy
-
-# Mailpit como servicio: SMTP en 127.0.0.1:1025 y la bandeja web en :8025
-sudo tee /etc/systemd/system/mailpit.service >/dev/null <<'EOF'
-[Unit]
-Description=Mailpit
-After=network.target
-[Service]
-User=entradasya
-ExecStart=/usr/local/bin/mailpit --smtp 127.0.0.1:1025 --listen 0.0.0.0:8025
-Restart=on-failure
-[Install]
-WantedBy=multi-user.target
-EOF
-sudo systemctl daemon-reload && sudo systemctl enable --now mailpit
 ```
 
-## 5. PostgreSQL: una base y un usuario por servicio [VM]
+> Estar en el grupo `docker` equivale a tener root en la máquina. Por eso `deploy` no tiene contraseña ni se
+> usa para nada más que el runner.
 
-Desde la carpeta del repositorio clonado en la VM (`git clone <url> ~/entradasya`):
+## 4. Variables y secretos [VM]
 
 ```bash
-sudo -u postgres psql -f ~/entradasya/infra/postgres/crear-bases.sql
+git clone https://github.com/Aliaga23/Diplo-Mod-03.git ~/entradasya
+cd ~/entradasya
+sudo cp .env.example /etc/entradasya/entradasya.env
 
-# Cambia las contraseñas de desarrollo por unas reales; se imprimen para usarlas en el paso 6
+# Valores reales: secretos comunes y una contraseña por base de datos
+{
+  echo "WEB_PORT=80"
+  echo "WEB_BASE_URL=http://$(hostname -I | awk '{print $1}')"
+  echo "JWT_SECRET=$(openssl rand -hex 32)"
+  echo "INTERNAL_API_TOKEN=$(openssl rand -hex 32)"
+  echo "POSTGRES_PASSWORD=$(openssl rand -hex 16)"
+  for s in AUTH EVENTS ORDERS PAYMENTS TICKETS CHECKIN; do echo "${s}_DB_PASSWORD=$(openssl rand -hex 16)"; done
+} | sudo tee -a /etc/entradasya/entradasya.env >/dev/null
+
+sudo chown root:deploy /etc/entradasya/entradasya.env && sudo chmod 640 /etc/entradasya/entradasya.env
+```
+
+Las líneas agregadas al final reemplazan a las de desarrollo, porque compose se queda con el último valor.
+
+## 5. Infraestructura: PostgreSQL, Mailpit y Falco [VM]
+
+```bash
+cd ~/entradasya
+export COMPOSE_ENV_FILES=/etc/entradasya/entradasya.env
+sudo -E docker compose up -d postgres mailpit falco
+
+# crear-bases.sql crea los usuarios con contraseñas de desarrollo; aquí se cambian por las reales
+set -a; . /etc/entradasya/entradasya.env; set +a
 for s in auth events orders payments tickets checkin; do
-  p=$(openssl rand -hex 16)
-  sudo -u postgres psql -qc "ALTER ROLE ${s}_user PASSWORD '$p';" && echo "${s}_user  $p"
+  v="${s^^}_DB_PASSWORD"
+  sudo -E docker compose exec -T postgres psql -U postgres -qc "ALTER ROLE ${s}_user PASSWORD '${!v}';"
 done
 ```
 
-Guarda esa salida. PostgreSQL solo escucha en `127.0.0.1`, que es lo que trae Ubuntu por defecto.
+PostgreSQL no publica ningún puerto: solo lo alcanzan los contenedores de la red `interna`.
 
-## 6. Variables de entorno de cada servicio [VM]
-
-Crea un archivo por servicio en `/etc/entradasya/` partiendo del `.env.example` de su carpeta. Hay tres
-diferencias con el entorno local:
-
-- PostgreSQL usa el puerto **5432**, y cada servicio lleva **su** contraseña real.
-- `JWT_SECRET` e `INTERNAL_API_TOKEN` son **nuevos y comunes** a todos. Genéralos con `openssl rand -hex 32`.
-- tickets lleva `TICKETS_DIR=/var/lib/entradasya/tickets`.
-- notifications lleva `WEB_BASE_URL=http://<IP-de-la-VM>`.
-
-```bash
-cd ~/entradasya
-for pair in auth:node-auth events:python-events orders:dotnet-orders payments:go-payments \
-            tickets:python-tickets notifications:node-notifications checkin:go-checkin; do
-  s=${pair%%:*}; dir=${pair#*:}
-  sudo cp backend/$dir/.env.example /etc/entradasya/$s.env
-done
-sudo nano /etc/entradasya/auth.env     # …y así con cada uno
-sudo chown root:deploy /etc/entradasya/*.env && sudo chmod 640 /etc/entradasya/*.env
-```
-
-## 7. Servicios (systemd) y Nginx [VM]
-
-```bash
-cd ~/entradasya
-sudo cp infra/systemd/entradasya-*.service /etc/systemd/system/
-sudo systemctl daemon-reload
-sudo systemctl enable entradasya-{auth,events,orders,payments,tickets,notifications,checkin}
-
-sudo cp infra/nginx/entradasya.conf /etc/nginx/sites-available/entradasya
-sudo ln -sf /etc/nginx/sites-available/entradasya /etc/nginx/sites-enabled/entradasya
-sudo rm -f /etc/nginx/sites-enabled/default
-sudo nginx -t && sudo systemctl reload nginx
-```
-
-Los servicios arrancan en cuanto el pipeline publica su código (paso 9).
-
-## 8. Runner self-hosted de GitHub Actions [VM]
+## 6. Runner self-hosted de GitHub Actions [VM]
 
 El runner vive **dentro** de la VM y es él quien se conecta a GitHub. Por eso no hace falta abrir el puerto SSH
 a Internet.
@@ -154,28 +100,25 @@ a Internet.
 sudo -iu deploy
 mkdir actions-runner && cd actions-runner
 # curl … && tar xzf …     (copiar de la página de GitHub)
-./config.sh --url https://github.com/<usuario>/<repo> --token <TOKEN> --labels entradasya --unattended
+./config.sh --url https://github.com/Aliaga23/Diplo-Mod-03 --token <TOKEN> --labels entradasya --unattended
 exit
 cd /home/deploy/actions-runner && sudo ./svc.sh install deploy && sudo ./svc.sh start
 ```
 
-3. Para que el runner encuentre Go y guarde el Python de uv en `/opt`, agrega estas dos líneas a
-`/home/deploy/actions-runner/.env` y reinicia el runner con `sudo ./svc.sh stop && sudo ./svc.sh start`:
+Los secrets `COSIGN_PRIVATE_KEY` y `COSIGN_PASSWORD` ya están cargados en el repositorio. La VM solo necesita
+`cosign.pub`, que viene en el código.
 
-```
-PATH=/usr/local/go/bin:/usr/local/bin:/usr/bin:/bin
-UV_PYTHON_INSTALL_DIR=/opt/entradasya/.python
-```
+## 7. Primer despliegue y verificación
 
-## 9. Primer despliegue y verificación
+En GitHub → *Actions*, ejecuta a mano (*Run workflow*) cada workflow una vez, empezando por `web` al final.
+Cada uno construye, firma y verifica su imagen; luego, en la VM, vuelve a verificar la firma, corre las
+migraciones y levanta el contenedor. A partir de ahí, **cada push a `main` que toque la carpeta de un servicio
+despliega solo ese servicio** (criterio 4).
 
-En GitHub → *Actions*, ejecuta a mano (*Run workflow*) cada `deploy-*` una vez. A partir de ahí, **cada push
-a `main` que toque la carpeta de un servicio despliega solo ese servicio** (criterio 4).
-
-**[VM]** — crea las cuentas de demostración, luego del primer despliegue de auth:
+**[VM]** — crea las cuentas de demostración, después del primer despliegue de auth:
 
 ```bash
-sudo -iu deploy bash -c 'cd /opt/entradasya/auth && set -a && . /etc/entradasya/auth.env && set +a && node src/scripts/seed.ts'
+cd ~/entradasya && sudo -E docker compose run --rm auth-migraciones src/scripts/seed.ts
 ```
 
 **[PC]** — prueba de punta a punta, contra el servidor:
@@ -184,4 +127,11 @@ sudo -iu deploy bash -c 'cd /opt/entradasya/auth && set -a && . /etc/entradasya/
 BASE=http://<IP-de-la-VM> MAILPIT=http://<IP-de-la-VM>:8025 bash scripts/e2e.sh
 ```
 
-Para revisar los logs: `journalctl -u entradasya-orders -f`. Para ver el estado: `systemctl status 'entradasya-*'`.
+Para el día a día, desde `~/entradasya` y con `COMPOSE_ENV_FILES` exportada:
+
+| Para | Comando |
+|---|---|
+| Ver estado | `sudo -E docker compose ps` |
+| Ver logs | `sudo -E docker compose logs -f orders` |
+| Ver alertas de Falco | `sudo -E docker compose logs -f falco` |
+| Verificar a mano la imagen que corre | `cosign verify --key cosign.pub ghcr.io/aliaga23/entradasya-orders:latest` |

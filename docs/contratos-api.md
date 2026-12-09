@@ -68,7 +68,8 @@ Nada de puertos, URLs, contraseñas ni secretos en el código. Cada servicio tra
 ### 3.3 Rutas internas (servicio a servicio)
 
 - Viven bajo `/internal/...` y exigen el header `X-Internal-Token: <INTERNAL_API_TOKEN>`. Sin él → `401`.
-- Nginx nunca las expone. payments y notifications además escuchan solo en `127.0.0.1`.
+- Nginx nunca las expone. payments y notifications además no son alcanzables desde afuera: nativos escuchan
+  solo en `127.0.0.1`, y en Docker viven solo en la red `interna`, sin puerto publicado.
 
 ### 3.4 Formato
 

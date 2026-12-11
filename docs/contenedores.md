@@ -111,12 +111,23 @@ Hay un workflow por servicio (`.github/workflows/<servicio>.yml`) y cada uno tie
    no la etiqueta, porque una etiqueta puede apuntar a otra imagen mañana y un digest no.
 3. **Verifica** la firma con `cosign verify --key cosign.pub`.
 
-**`desplegar`**, en la VM, con el runner self-hosted:
+**`compose`**, en otro runner de GitHub, limpio:
 
-1. **Vuelve a verificar la firma** con `cosign.pub` antes de usar la imagen. Si alguien cambió la imagen en el
-   registry después de firmarla, el digest no coincide, la verificación falla y el despliegue se corta.
-2. Corre las migraciones y recrea solo ese servicio con `docker compose up -d --no-deps --wait`, apuntando al
-   digest verificado.
+1. **Vuelve a verificar las firmas** con `cosign.pub` antes de usar las imágenes, con
+   [`scripts/verificar-imagenes.sh`](../scripts/verificar-imagenes.sh). La imagen recién construida se verifica
+   por su digest; las otras siete, por su `latest`. El script devuelve cada imagen fijada al digest que
+   verificó (`<SERVICIO>_IMAGEN=...@sha256:...`). Si alguien cambió una imagen en el registry después de
+   firmarla, la verificación falla y el job se corta antes de correr nada.
+2. Levanta los 8 servicios con `docker compose up -d --no-build --wait`, usando solo esos digests.
+3. Crea las cuentas de demostración y corre la prueba de punta a punta (`scripts/e2e.sh`) contra la web.
+
+El mismo script sirve para levantar el compose en cualquier máquina usando solo imágenes verificadas:
+
+```bash
+bash scripts/verificar-imagenes.sh > imagenes.env    # falla si alguna firma no es válida
+set -a; . ./imagenes.env; set +a
+docker compose up -d --no-build --wait
+```
 
 ### Verificar a mano
 

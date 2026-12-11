@@ -25,7 +25,7 @@ infra/
   local/compose.yaml    solo PostgreSQL + Mailpit, para correr los servicios nativos
   postgres/             script de bases y usuarios (uno por servicio)
   falco/                reglas propias de Falco
-.github/workflows/      un pipeline por servicio: imagen → firma → verificación → despliegue
+.github/workflows/      un pipeline por servicio: imagen → firma → verificación → compose
 scripts/e2e.sh          prueba de punta a punta de los criterios de aceptación
 docs/                   arquitectura, contratos entre servicios, guía del servidor
 ```
@@ -38,7 +38,7 @@ Cada servicio tiene su **README** con requisitos, variables de entorno y pasos p
 - [Arquitectura](docs/arquitectura.md): diagrama, quién llama a quién, decisiones y capas.
 - [Contratos de la API](docs/contratos-api.md): puertos, rutas, JWT, formato de errores y salud.
 - [Contenedores](docs/contenedores.md): imágenes, compose, firma con cosign y Falco.
-- [Servidor Ubuntu y pipeline](docs/servidor-ubuntu.md): instalación con Docker y despliegue continuo.
+- [Servidor Ubuntu](docs/servidor-ubuntu.md): instalación opcional en una VM con Docker.
 
 ## Correr todo con Docker Compose
 

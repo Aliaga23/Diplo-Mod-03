@@ -1,8 +1,9 @@
-# Servidor Ubuntu: Docker y pipeline
+# Servidor Ubuntu con Docker (opcional)
 
-EntradasYa corre en **un** servidor Ubuntu con Docker. Los 8 servicios, PostgreSQL, Mailpit y Falco
-se levantan con el `compose.yaml` del repositorio. El servidor no compila nada: cada pipeline sube a
-GHCR una imagen firmada, y en la VM se verifica la firma antes de usarla (ver [contenedores.md](contenedores.md)).
+El práctico no pide un servidor: los pipelines ya verifican las firmas y levantan el compose en un runner de
+GitHub (ver [contenedores.md](contenedores.md)). Esta guía sirve para tener EntradasYa corriendo en una VM
+propia con las mismas imágenes firmadas de GHCR. El servidor no compila nada y solo usa imágenes cuya firma
+verificó antes.
 
 Esta guía va en orden. Cada bloque indica dónde se ejecuta: **[PC]** es PowerShell en Windows y **[VM]** es la
 terminal de la VM.
@@ -38,22 +39,12 @@ sudo install -m 755 /tmp/cosign /usr/local/bin/cosign
 
 Verifica: `docker version && docker compose version && cosign version`.
 
-## 3. Usuario que despliega [VM]
-
-```bash
-sudo useradd --create-home --shell /bin/bash deploy
-sudo usermod -aG docker deploy
-sudo install -d -o root -g deploy -m 750 /etc/entradasya
-```
-
-> Estar en el grupo `docker` equivale a tener root en la máquina. Por eso `deploy` no tiene contraseña ni se
-> usa para nada más que el runner.
-
-## 4. Variables y secretos [VM]
+## 3. Variables y secretos [VM]
 
 ```bash
 git clone https://github.com/Aliaga23/Diplo-Mod-03.git ~/entradasya
 cd ~/entradasya
+sudo install -d -m 700 /etc/entradasya
 sudo cp .env.example /etc/entradasya/entradasya.env
 
 # Valores reales: secretos comunes y una contraseña por base de datos
@@ -66,12 +57,12 @@ sudo cp .env.example /etc/entradasya/entradasya.env
   for s in AUTH EVENTS ORDERS PAYMENTS TICKETS CHECKIN; do echo "${s}_DB_PASSWORD=$(openssl rand -hex 16)"; done
 } | sudo tee -a /etc/entradasya/entradasya.env >/dev/null
 
-sudo chown root:deploy /etc/entradasya/entradasya.env && sudo chmod 640 /etc/entradasya/entradasya.env
+sudo chmod 600 /etc/entradasya/entradasya.env
 ```
 
 Las líneas agregadas al final reemplazan a las de desarrollo, porque compose se queda con el último valor.
 
-## 5. Infraestructura: PostgreSQL, Mailpit y Falco [VM]
+## 4. Infraestructura: PostgreSQL, Mailpit y Falco [VM]
 
 ```bash
 cd ~/entradasya
@@ -79,7 +70,7 @@ export COMPOSE_ENV_FILES=/etc/entradasya/entradasya.env
 sudo -E docker compose up -d postgres mailpit falco
 
 # crear-bases.sql crea los usuarios con contraseñas de desarrollo; aquí se cambian por las reales
-set -a; . /etc/entradasya/entradasya.env; set +a
+set -a; source <(sudo cat /etc/entradasya/entradasya.env); set +a
 for s in auth events orders payments tickets checkin; do
   v="${s^^}_DB_PASSWORD"
   sudo -E docker compose exec -T postgres psql -U postgres -qc "ALTER ROLE ${s}_user PASSWORD '${!v}';"
@@ -88,37 +79,26 @@ done
 
 PostgreSQL no publica ningún puerto: solo lo alcanzan los contenedores de la red `interna`.
 
-## 6. Runner self-hosted de GitHub Actions [VM]
+## 5. Levantar los servicios con imágenes verificadas [VM]
 
-El runner vive **dentro** de la VM y es él quien se conecta a GitHub. Por eso no hace falta abrir el puerto SSH
-a Internet.
-
-1. Entra en GitHub → repositorio → *Settings → Actions → Runners → New self-hosted runner → Linux*.
-2. Como usuario `deploy`, ejecuta los comandos que muestra GitHub. Cuando pida etiquetas, agrega `entradasya`:
+`verificar-imagenes.sh` comprueba con `cosign.pub` la firma de las 8 imágenes y las fija a su digest. Si una
+firma no es válida, termina con error y no se levanta nada.
 
 ```bash
-sudo -iu deploy
-mkdir actions-runner && cd actions-runner
-# curl … && tar xzf …     (copiar de la página de GitHub)
-./config.sh --url https://github.com/Aliaga23/Diplo-Mod-03 --token <TOKEN> --labels entradasya --unattended
-exit
-cd /home/deploy/actions-runner && sudo ./svc.sh install deploy && sudo ./svc.sh start
+cd ~/entradasya && git pull
+export COMPOSE_ENV_FILES=/etc/entradasya/entradasya.env
+bash scripts/verificar-imagenes.sh > /tmp/imagenes.env
+set -a; . /tmp/imagenes.env; set +a
+sudo -E docker compose up -d --no-build --wait
 ```
 
-Los secrets `COSIGN_PRIVATE_KEY` y `COSIGN_PASSWORD` ya están cargados en el repositorio. La VM solo necesita
-`cosign.pub`, que viene en el código.
+Para actualizar después de un push, se repiten los mismos comandos: el pipeline ya dejó firmadas las nuevas
+imágenes `latest`, y compose recrea solo los contenedores cuya imagen cambió.
 
-## 7. Primer despliegue y verificación
-
-En GitHub → *Actions*, ejecuta a mano (*Run workflow*) cada workflow una vez, empezando por `web` al final.
-Cada uno construye, firma y verifica su imagen; luego, en la VM, vuelve a verificar la firma, corre las
-migraciones y levanta el contenedor. A partir de ahí, **cada push a `main` que toque la carpeta de un servicio
-despliega solo ese servicio** (criterio 4).
-
-**[VM]** — crea las cuentas de demostración, después del primer despliegue de auth:
+La primera vez, crea las cuentas de demostración:
 
 ```bash
-cd ~/entradasya && sudo -E docker compose run --rm auth-migraciones src/scripts/seed.ts
+sudo -E docker compose run --rm auth-migraciones src/scripts/seed.ts
 ```
 
 **[PC]** — prueba de punta a punta, contra el servidor:

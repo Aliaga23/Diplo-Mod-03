@@ -1,9 +1,10 @@
 # Pipeline de notifications (Node.js): cada push a main que toque backend/node-notifications pasa por cuatro pasos.
-#   1. imagen:     construye la imagen y la sube a GHCR (runner de GitHub).
-#   2. firma:      la firma con cosign usando la llave privada guardada como secret del repo.
+#   1. imagen:       construye la imagen y la sube a GHCR.
+#   2. firma:        la firma con cosign usando la llave privada guardada como secret del repo.
 #   3. verificación: comprueba la firma con cosign.pub antes de dar la imagen por buena.
-#   4. despliegue: en la VM (runner self-hosted) se vuelve a verificar la firma y recién entonces
-#                  se usa la imagen con docker compose. Una imagen sin firma válida nunca llega a correr.
+#   4. compose:      en un runner limpio vuelve a verificar las firmas de las 8 imágenes y solo entonces
+#                    las usa: levanta el compose con esos digests y corre la prueba de punta a punta.
+#                    Una imagen sin firma válida nunca llega a correr.
 # Ver docs/contenedores.md.
 name: notifications
 
@@ -75,41 +76,42 @@ jobs:
           DIGEST: ${{ steps.build.outputs.digest }}
         run: cosign verify --key cosign.pub "$IMAGEN@$DIGEST"
 
-  desplegar:
-    name: Verificar la firma y desplegar
+  compose:
+    name: Verificar las firmas y levantar el compose
     needs: imagen
-    runs-on: [self-hosted, linux, entradasya]
+    runs-on: ubuntu-latest
     permissions:
       contents: read
       packages: read
     env:
       DIGEST: ${{ needs.imagen.outputs.digest }}
-      # docker compose toma de aquí el proyecto y las variables reales del servidor.
-      COMPOSE_PROJECT_NAME: entradasya
-      COMPOSE_ENV_FILES: /etc/entradasya/entradasya.env
-    defaults:
-      run:
-        shell: bash
     steps:
       - uses: actions/checkout@v5
 
-      - name: Iniciar sesión en GHCR
-        run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+      - uses: sigstore/cosign-installer@v4.1.4
 
-      # Antes de usar la imagen se confirma que es la que firmó el pipeline y que nadie la cambió.
-      - name: Verificar la firma antes de usar la imagen
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # Antes de usar las imágenes se confirma que son las que firmó el pipeline y que nadie las cambió.
+      # notifications queda fijado al digest recién construido; los otros siete, a su latest firmado.
+      # Las variables <SERVICIO>_IMAGEN van a $GITHUB_ENV y compose las usa en los pasos siguientes.
+      - name: Verificar las firmas antes de usar las imágenes
+        run: bash scripts/verificar-imagenes.sh "notifications@$DIGEST" >> "$GITHUB_ENV"
+
+      - name: Levantar los 8 servicios con docker compose
+        run: docker compose up -d --no-build --wait --wait-timeout 300 auth events orders payments tickets notifications checkin web
+
+      - name: Prueba de punta a punta
         run: |
-          cosign verify --key cosign.pub "$IMAGEN@$DIGEST" > /dev/null
-          echo "Firma válida: $IMAGEN@$DIGEST"
+          docker compose run --rm auth-migraciones src/scripts/seed.ts
+          BASE=http://localhost:8080 bash scripts/e2e.sh
 
-      - name: Desplegar con docker compose
-        run: |
-          export NOTIFICATIONS_IMAGEN="$IMAGEN@$DIGEST"
-          docker compose pull notifications
-          docker compose up -d --no-deps --no-build --wait --wait-timeout 120 notifications
-
-      - name: Estado del servicio
+      - name: Estado de los contenedores
         if: always()
         run: |
-          docker compose ps notifications
+          docker compose ps -a
           docker compose logs --tail 50 notifications

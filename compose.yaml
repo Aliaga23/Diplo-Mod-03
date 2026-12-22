@@ -340,6 +340,10 @@ services:
       - json_output=true
       - -o
       - priority=notice
+      # Por defecto Falco se queda con la primera regla que coincide; con "all" un mismo evento
+      # dispara también las reglas propias aunque una regla de Falco ya lo haya marcado.
+      - -o
+      - rule_matching=all
     volumes:
       - /var/run/docker.sock:/host/var/run/docker.sock
       - /proc:/host/proc:ro
